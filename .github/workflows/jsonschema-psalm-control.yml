@@ -1,0 +1,121 @@
+name: JsonSchema Psalm controls
+
+on:
+  push:
+    branches: ['ci/jsonschema-psalm-control-dec10']
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  compare:
+    name: Psalm control (${{ matrix.target }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [base, head]
+    env:
+      CONTROL_BASE: ed6f16e828b3950715fcddcee9f2cecb9986ba17
+      CONTROL_HEAD: 958a3fd94711959be03eb96c8d44028764c062ed
+      CONTROL_MERGE: ae5b250f0aa34bc7ca370d08cb5486657ad36329
+      CONTROL_TARGET: ${{ matrix.target }}
+      COMPOSER_PROCESS_TIMEOUT: '0'
+      COMPOSER_NO_INTERACTION: '1'
+      COMPOSER_NO_AUDIT: '1'
+    steps:
+      - name: Setup PHP
+        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962
+        with:
+          php-version: '8.4'
+          ini-values: memory_limit=-1,intl.default_locale=en,intl.error_level=0
+          coverage: none
+
+      - name: Checkout exact PR merge
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: symfony/symfony
+          ref: ae5b250f0aa34bc7ca370d08cb5486657ad36329
+          persist-credentials: false
+          fetch-depth: 3
+
+      - name: Verify source identities and switch to base
+        run: |
+          test "$(git rev-parse HEAD)" = "$CONTROL_MERGE"
+          test "$(git rev-parse HEAD^1)" = "$CONTROL_BASE"
+          test "$(git rev-parse HEAD^2)" = "$CONTROL_HEAD"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$(git rev-parse "$CONTROL_HEAD^{tree}")"
+          mkdir -p "$RUNNER_TEMP/psalm-control"
+          git checkout -q "$CONTROL_BASE"
+          git log -1 --format=%H
+
+      - name: Install native Psalm dependencies
+        run: |
+          composer_config_dir="$(composer config home)"
+          mkdir -p "$composer_config_dir"
+          cp .github/composer-config.json "$composer_config_dir/config.json"
+          export COMPOSER_ROOT_VERSION=8.2.x-dev
+          composer remove --dev --no-update --no-interaction symfony/phpunit-bridge
+          composer require --no-progress --ansi --no-plugins psalm/phar:7.35.0 phpunit/phpunit:^11.5 php-http/discovery psr/event-dispatcher mongodb/mongodb jetbrains/phpstorm-stubs
+          cp composer.lock "$RUNNER_TEMP/psalm-control/composer.lock"
+          php --version
+          ./vendor/bin/psalm.phar --version
+
+      - name: Generate native baseline on exact base
+        run: |
+          ./vendor/bin/psalm.phar --set-baseline=.github/sa-tools/psalm.baseline.xml --no-progress 2>&1 | tee "$RUNNER_TEMP/psalm-control/baseline.log"
+          cp .github/sa-tools/psalm.baseline.xml "$RUNNER_TEMP/psalm-control/baseline.xml"
+
+      - name: Switch to control target
+        run: |
+          git checkout -- composer.json
+          target_sha="$CONTROL_BASE"
+          if test "$CONTROL_TARGET" = head; then target_sha="$CONTROL_HEAD"; fi
+          git checkout -m "$target_sha"
+          test "$(git rev-parse HEAD)" = "$target_sha"
+          git log -1 --format=%H
+
+      - name: Record warm and cold analysis findings
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+
+          out = Path(os.environ['RUNNER_TEMP']) / 'psalm-control'
+          metadata = {
+              'target': os.environ['CONTROL_TARGET'],
+              'base': os.environ['CONTROL_BASE'],
+              'head': os.environ['CONTROL_HEAD'],
+              'checkout': subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(),
+              'source_tree': subprocess.check_output(['git', 'rev-parse', 'HEAD^{tree}'], text=True).strip(),
+              'baseline_sha256': hashlib.sha256((out / 'baseline.xml').read_bytes()).hexdigest(),
+              'composer_lock_sha256': hashlib.sha256((out / 'composer.lock').read_bytes()).hexdigest(),
+              'psalm_config_sha256': hashlib.sha256(Path('psalm.xml').read_bytes()).hexdigest(),
+              'probes': [],
+          }
+          for name, options in [('warm', []), ('cold', ['--no-cache'])]:
+              with (out / (name + '.json')).open('wb') as stdout, (out / (name + '.stderr')).open('wb') as stderr:
+                  result = subprocess.run(['./vendor/bin/psalm.phar', '--no-progress', '--output-format=json', *options], stdout=stdout, stderr=stderr)
+              assert result.returncode in (0, 2), (name, result.returncode)
+              findings = json.loads((out / (name + '.json')).read_text())
+              assert isinstance(findings, list)
+              metadata['probes'].append({'name': name, 'exit_code': result.returncode, 'findings': findings})
+              print(json.dumps({'target': metadata['target'], 'probe': name, 'exit_code': result.returncode, 'findings': len(findings)}), flush=True)
+          (out / 'result.json').write_text(json.dumps(metadata, indent=2) + '\n')
+          PY
+
+      - name: Upload control evidence
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: psalm-control-${{ matrix.target }}
+          path: ${{ runner.temp }}/psalm-control/
+          if-no-files-found: error
