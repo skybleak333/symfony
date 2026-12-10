@@ -742,6 +742,30 @@ class SchemaGeneratorTest extends TestCase
         $this->assertSameSchema(['type' => 'integer', 'default' => 1, 'minimum' => 1, 'maximum' => 5, 'exclusiveMaximum' => true], $properties['stars']);
     }
 
+    #[DataProvider('provideUnconstrainedConstraintDialects')]
+    public function testUnconstrainedPropertiesKeepTheirNullConstraints(Dialect $dialect)
+    {
+        $definition = SchemaGenerator::create()->generate(Type::object(Fixtures\UnconstrainedConstraints::class), new Configuration($dialect))->getDefinitions()['UnconstrainedConstraints'];
+
+        $this->assertSameSchema([
+            'required' => ['not' => ['enum' => [null]]],
+            'untypedRequired' => ['not' => ['enum' => [null]]],
+            'choice' => ['enum' => ['a', 'b', null]],
+            'untypedChoice' => ['enum' => ['a', 'b', null]],
+            'requiredWithDefault' => ['default' => 'a', 'not' => ['enum' => [null]]],
+            'choiceWithDefault' => ['default' => 'a', 'enum' => ['a', 'b', null]],
+            'requiredChoice' => ['not' => ['enum' => [null]], 'enum' => ['a', 'b']],
+        ], $definition['properties']);
+        $this->assertSame(['required', 'untypedRequired', 'requiredWithDefault', 'requiredChoice'], $definition['required']);
+    }
+
+    public static function provideUnconstrainedConstraintDialects(): iterable
+    {
+        yield 'JSON Schema 2020-12' => [Dialect::jsonSchema202012()];
+        yield 'OpenAPI 3.1' => [Dialect::openApi31()];
+        yield 'OpenAPI 3.0' => [Dialect::openApi30()];
+    }
+
     public function testRepeatedConstraintsKeepThePatternsOfTheProvidedSchema()
     {
         $generator = SchemaGenerator::create(null, [], [new FixedPropertySchemaProvider(RepeatedConstraints::class, 'openingTime', ['type' => 'string', 'pattern' => '^[0-2]', 'allOf' => [['maxLength' => 8]]])]);
