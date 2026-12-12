@@ -51,15 +51,17 @@ final class JsonPathUtils
 
         foreach (\array_slice($tokens, 0, self::MAX_REDUCED_TOKENS) as $token) {
             $boundaries = [];
+            $firstChar = self::getFirstChar($json, $currentOffset);
 
-            if (TokenType::Name === $token->type) {
+            // the splitter does not check that it is given a value of the expected type
+            if (TokenType::Name === $token->type && '{' === $firstChar) {
                 foreach (Splitter::splitDict($json, $currentOffset, $currentLength) as $key => $bound) {
                     if ($key === $token->value) {
                         $boundaries[$key] = $bound;
                         break;
                     }
                 }
-            } elseif (TokenType::Bracket === $token->type && preg_match('/^\d+$/', $token->value)) {
+            } elseif (TokenType::Bracket === $token->type && '[' === $firstChar && preg_match('/^\d+$/', $token->value)) {
                 foreach (Splitter::splitList($json, $currentOffset, $currentLength) as $key => $bound) {
                     if ((string) $key === $token->value) {
                         $boundaries[$key] = $bound;
@@ -90,6 +92,20 @@ final class JsonPathUtils
             'json' => stream_get_contents($json, $currentLength, $currentOffset),
             'tokens' => $remainingTokens,
         ];
+    }
+
+    /**
+     * @param resource $json
+     */
+    private static function getFirstChar(mixed $json, int $offset): string|false
+    {
+        fseek($json, $offset);
+
+        do {
+            $char = fgetc($json);
+        } while (false !== $char && str_contains(" \t\n\r", $char));
+
+        return $char;
     }
 
     /**
